@@ -1,0 +1,8 @@
+* text=auto
+
+*.c text
+*.h text
+*.s text
+*.md text
+*.ioc text
+*.uvprojx text
