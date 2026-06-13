@@ -12,6 +12,7 @@
 - FatFs 文件系统，支持 SD 卡挂载、文件创建、分段写入、文件关闭
 - 自动生成 WAV 文件头，录音完成后回写真实数据长度
 - 自动递增文件名，避免同名前缀覆盖已有录音
+- 轻量级实时音频预处理，支持 DC 去偏、软噪声门、PCM 限幅和串口可调参数
 - 串口输出 SD 卡状态、录音进度、DMA half/full 计数和 overrun 统计
 
 ## Hardware
@@ -42,7 +43,8 @@ flowchart LR
     TIM3["TIM3 TRGO"] --> ADC["ADC1 sampling"]
     ADC --> DMA["DMA circular buffer"]
     DMA --> BUF["Half/full buffer callback"]
-    BUF --> WAV["PCM conversion + WAV block writer"]
+    BUF --> DSP["DC removal + soft noise gate"]
+    DSP --> WAV["PCM conversion + WAV block writer"]
     WAV --> FATFS["FatFs"]
     FATFS --> SD["SD card WAV file"]
 ```
@@ -59,6 +61,9 @@ Enable newline when sending commands from the serial tool.
 | `music` | Set music mode, 48 kHz |
 | `dur 10` | Set recording duration to 10 seconds |
 | `name SONG` | Set filename prefix, max 5 chars |
+| `dsp on` | Enable real-time soft noise gate processing |
+| `dsp off` | Bypass noise gate for baseline comparison |
+| `gate 18` | Set current mode noise gate threshold, 0..255 ADC counts |
 | `adc` | Monitor ADC DMA statistics |
 | `test` | Test SD card append write |
 | `r` | Start recording with current config |
@@ -69,6 +74,8 @@ Example:
 music
 dur 10
 name SONG
+dsp on
+gate 4
 r
 ```
 
@@ -87,4 +94,4 @@ The generated file will use an auto-incrementing name such as `SONG000.WAV`, `SO
 
 - The project is designed for educational and resume demonstration use.
 - MAX9814 is an analog microphone module. Background noise depends on gain, wiring, power supply quality, and physical environment.
-- Current implementation records mono PCM WAV files. Advanced features such as AGC tuning, digital filtering, and playback are left as future work.
+- Current implementation records mono PCM WAV files and includes a lightweight integer audio preprocessing chain. Advanced features such as AGC tuning, high-pass/notch filtering, spectral analysis, and playback are left as future work.

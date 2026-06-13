@@ -51,6 +51,13 @@ typedef struct
   char file_prefix[6];
 } AudioConfig_t;
 
+typedef struct
+{
+  uint8_t enabled;
+  uint16_t voice_gate_adc;
+  uint16_t music_gate_adc;
+} AudioDspConfig_t;
+
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -63,8 +70,10 @@ typedef struct
 #define AUDIO_DEFAULT_RECORD_SECONDS 5U
 #define AUDIO_WAV_HEADER_SIZE    44U
 #define AUDIO_PREFIX_MAX_LEN     5U
-#define AUDIO_VOICE_NOISE_GATE_ADC_COUNTS 18
-#define AUDIO_MUSIC_NOISE_GATE_ADC_COUNTS 4
+#define AUDIO_VOICE_NOISE_GATE_ADC_COUNTS 18U
+#define AUDIO_MUSIC_NOISE_GATE_ADC_COUNTS 4U
+#define AUDIO_MAX_NOISE_GATE_ADC_COUNTS   255U
+#define AUDIO_PCM_GAIN_SHIFT              5U
 #define UI_CMD_LINE_SIZE         48U
 #define UI_UART_RX_RING_SIZE     256U
 
@@ -90,6 +99,11 @@ static AudioConfig_t g_audio_config = {
   AUDIO_VOICE_SAMPLE_RATE_HZ,
   AUDIO_DEFAULT_RECORD_SECONDS,
   "VOICE"
+};
+static AudioDspConfig_t g_audio_dsp_config = {
+  1U,
+  AUDIO_VOICE_NOISE_GATE_ADC_COUNTS,
+  AUDIO_MUSIC_NOISE_GATE_ADC_COUNTS
 };
 static char g_cmd_line[UI_CMD_LINE_SIZE];
 static uint32_t g_cmd_line_len = 0;
@@ -117,6 +131,10 @@ static FRESULT Audio_WriteWavBlock(const uint16_t *buf,
                                    uint32_t sample_count,
                                    uint32_t target_data_bytes,
                                    uint32_t *data_written);
+static uint16_t Audio_CurrentNoiseGate(void);
+static void Audio_ProcessPcmBlock(const uint16_t *adc_buf,
+                                  int16_t *pcm_buf,
+                                  uint32_t sample_count);
 static void Audio_RecordWavToSd(uint32_t seconds);
 static void Audio_MonitorAdcStats(uint32_t report_count);
 static const char *Audio_ModeName(AudioMode_t mode);
@@ -124,6 +142,8 @@ static HAL_StatusTypeDef Audio_ConfigureTimer(uint32_t sample_rate_hz);
 static void Audio_SetMode(AudioMode_t mode);
 static void Audio_SetDuration(uint32_t seconds);
 static void Audio_SetPrefix(const char *prefix);
+static void Audio_SetDspEnabled(uint8_t enabled);
+static void Audio_SetNoiseGate(uint32_t gate_adc_counts);
 static void Audio_PrintConfig(void);
 static void SD_TestWriteFile(void);
 static void SD_PrintLowLevelStatus(const char *tag);
@@ -425,13 +445,9 @@ static FRESULT Audio_WriteWavBlock(const uint16_t *buf,
 {
   FRESULT res;
   UINT bytes_written = 0;
-  uint32_t i;
   uint32_t samples_to_write = sample_count;
   uint32_t bytes_left;
   uint32_t bytes_to_write;
-  int32_t dc_sum = 0;
-  int32_t dc_center;
-  int32_t noise_gate;
 
   if (*data_written >= target_data_bytes)
   {
@@ -449,36 +465,7 @@ static FRESULT Audio_WriteWavBlock(const uint16_t *buf,
     return FR_OK;
   }
 
-  for (i = 0; i < samples_to_write; i++)
-  {
-    dc_sum += buf[i];
-  }
-  dc_center = dc_sum / (int32_t)samples_to_write;
-  noise_gate = (g_audio_config.mode == AUDIO_MODE_VOICE) ?
-               AUDIO_VOICE_NOISE_GATE_ADC_COUNTS :
-               AUDIO_MUSIC_NOISE_GATE_ADC_COUNTS;
-
-  for (i = 0; i < samples_to_write; i++)
-  {
-    int32_t centered = (int32_t)buf[i] - dc_center;
-    int32_t pcm;
-
-    if ((centered > -noise_gate) && (centered < noise_gate))
-    {
-      centered = 0;
-    }
-
-    pcm = centered << 5;
-    if (pcm > 32767)
-    {
-      pcm = 32767;
-    }
-    else if (pcm < -32768)
-    {
-      pcm = -32768;
-    }
-    g_pcm_write_buf[i] = (int16_t)pcm;
-  }
+  Audio_ProcessPcmBlock(buf, g_pcm_write_buf, samples_to_write);
 
   bytes_to_write = samples_to_write * sizeof(int16_t);
   res = f_write(&SDFile, g_pcm_write_buf, bytes_to_write, &bytes_written);
@@ -493,6 +480,62 @@ static FRESULT Audio_WriteWavBlock(const uint16_t *buf,
 
   *data_written += bytes_written;
   return FR_OK;
+}
+
+static uint16_t Audio_CurrentNoiseGate(void)
+{
+  return (g_audio_config.mode == AUDIO_MODE_MUSIC) ?
+         g_audio_dsp_config.music_gate_adc :
+         g_audio_dsp_config.voice_gate_adc;
+}
+
+static void Audio_ProcessPcmBlock(const uint16_t *adc_buf,
+                                  int16_t *pcm_buf,
+                                  uint32_t sample_count)
+{
+  uint32_t i;
+  int32_t dc_sum = 0;
+  int32_t dc_center;
+  uint16_t noise_gate = Audio_CurrentNoiseGate();
+
+  for (i = 0; i < sample_count; i++)
+  {
+    dc_sum += adc_buf[i];
+  }
+  dc_center = dc_sum / (int32_t)sample_count;
+
+  for (i = 0; i < sample_count; i++)
+  {
+    int32_t centered = (int32_t)adc_buf[i] - dc_center;
+    int32_t pcm;
+
+    if ((g_audio_dsp_config.enabled != 0U) && (noise_gate > 0U))
+    {
+      if (centered > (int32_t)noise_gate)
+      {
+        centered -= (int32_t)noise_gate;
+      }
+      else if (centered < -(int32_t)noise_gate)
+      {
+        centered += (int32_t)noise_gate;
+      }
+      else
+      {
+        centered = 0;
+      }
+    }
+
+    pcm = centered << AUDIO_PCM_GAIN_SHIFT;
+    if (pcm > 32767)
+    {
+      pcm = 32767;
+    }
+    else if (pcm < -32768)
+    {
+      pcm = -32768;
+    }
+    pcm_buf[i] = (int16_t)pcm;
+  }
 }
 
 static void Audio_RecordWavToSd(uint32_t seconds)
@@ -833,6 +876,33 @@ static void Audio_SetPrefix(const char *prefix)
   Audio_PrintConfig();
 }
 
+static void Audio_SetDspEnabled(uint8_t enabled)
+{
+  g_audio_dsp_config.enabled = (enabled != 0U) ? 1U : 0U;
+  Audio_PrintConfig();
+}
+
+static void Audio_SetNoiseGate(uint32_t gate_adc_counts)
+{
+  if (gate_adc_counts > AUDIO_MAX_NOISE_GATE_ADC_COUNTS)
+  {
+    printf("gate out of range, use 0..%lu ADC counts\r\n",
+           (unsigned long)AUDIO_MAX_NOISE_GATE_ADC_COUNTS);
+    return;
+  }
+
+  if (g_audio_config.mode == AUDIO_MODE_MUSIC)
+  {
+    g_audio_dsp_config.music_gate_adc = (uint16_t)gate_adc_counts;
+  }
+  else
+  {
+    g_audio_dsp_config.voice_gate_adc = (uint16_t)gate_adc_counts;
+  }
+
+  Audio_PrintConfig();
+}
+
 static void Audio_PrintConfig(void)
 {
   uint32_t target_bytes = g_audio_config.record_seconds *
@@ -846,6 +916,8 @@ static void Audio_PrintConfig(void)
   printf("duration   : %lu seconds\r\n", (unsigned long)g_audio_config.record_seconds);
   printf("prefix     : %sxxx.WAV\r\n", g_audio_config.file_prefix);
   printf("data size  : %lu bytes\r\n", (unsigned long)target_bytes);
+  printf("dsp        : %s\r\n", (g_audio_dsp_config.enabled != 0U) ? "on" : "off");
+  printf("noise gate : %u ADC counts\r\n", Audio_CurrentNoiseGate());
 }
 
 static void SD_TestWriteFile(void)
@@ -954,6 +1026,8 @@ static void UI_PrintMenu(void)
   printf("music      : music mode, 48 kHz, 16-bit mono\r\n");
   printf("dur N      : set duration, 1..60 seconds\r\n");
   printf("name ABC   : set filename prefix, max 5 chars\r\n");
+  printf("dsp on/off : enable or bypass soft noise gate\r\n");
+  printf("gate N     : set current mode noise gate, 0..255 ADC counts\r\n");
   printf("cfg        : show current config\r\n");
   printf("adc        : monitor ADC DMA statistics\r\n");
   printf("test       : test SD card append write\r\n");
@@ -1078,6 +1152,18 @@ static void UI_ProcessCommandLine(const char *line)
   else if (UI_StrStartsWithIgnoreCase(line, "name "))
   {
     Audio_SetPrefix(line + 5);
+  }
+  else if (UI_StrEqualIgnoreCase(line, "dsp on"))
+  {
+    Audio_SetDspEnabled(1U);
+  }
+  else if (UI_StrEqualIgnoreCase(line, "dsp off"))
+  {
+    Audio_SetDspEnabled(0U);
+  }
+  else if (UI_StrStartsWithIgnoreCase(line, "gate "))
+  {
+    Audio_SetNoiseGate((uint32_t)atoi(line + 5));
   }
   else if ((UI_StrEqualIgnoreCase(line, "cfg")) ||
            (UI_StrEqualIgnoreCase(line, "config")))
